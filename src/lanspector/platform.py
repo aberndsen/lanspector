@@ -11,12 +11,14 @@ from __future__ import annotations
 
 import contextlib
 import datetime
+import functools
 import os
 import pathlib
 import re
 import socket
 import stat
 import sys
+import threading
 from typing import IO, Any
 
 import numpy as np
@@ -50,11 +52,9 @@ HAS_WIN32 = False
 _win32security: Any = None
 _win32net: Any = None
 _win32netcon: Any = None
-_pywintypes: Any = None
 
 if sys.platform == "win32":  # pragma: no cover - Windows-only bindings
     try:
-        import pywintypes as _pywintypes
         import win32net as _win32net
         import win32netcon as _win32netcon
         import win32security as _win32security
@@ -67,6 +67,40 @@ if sys.platform == "win32":  # pragma: no cover - Windows-only bindings
 # ---------------------------------------------------------------------------
 # Primary public routines
 # ---------------------------------------------------------------------------
+
+
+def get_owner_and_permissions(
+    path: str,
+    *,
+    permissions: bool = True,
+    domain: str | None = None,
+    st: os.stat_result | None = None,
+) -> tuple[str, list[PermissionEntry] | None]:
+    """Fetch object owner and (optionally) effective permissions in a single OS call.
+
+    On Windows, combines ``OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION``
+    into one ``GetFileSecurity`` RPC and caches SID resolutions. On POSIX, reuses
+    *st* when supplied and caches ``pwd`` / ``grp`` lookups.
+
+    Parameters
+    ----------
+    path
+        Filesystem path to inspect.
+    permissions
+        Also harvest effective permissions when ``True``.
+    domain
+        Optional Windows domain hint passed to ``LookupAccountSid``.
+    st
+        Optional pre-fetched :class:`os.stat_result` to avoid redundant ``lstat`` calls on POSIX.
+
+    Returns
+    -------
+    tuple[str, list[PermissionEntry] | None]
+        Pair of ``(owner_name, permission_entries_or_none)``.
+    """
+    if HAS_WIN32:  # pragma: no cover - Windows-only
+        return _win32_owner_and_permissions(path, permissions=permissions, domain=domain)
+    return _posix_owner_and_permissions(path, permissions=permissions, st=st)
 
 
 def get_path_owner(path: str) -> str:
@@ -483,36 +517,51 @@ def _posix_mode_to_permission(
     return "Special"
 
 
-def _posix_owner(path: str) -> str:
-    """Resolve owner username via POSIX lstat/pwd."""
-    try:
-        st = os.lstat(path)
-    except OSError:
-        return "AccessDenied"
-    if pwd is not None:
-        try:
-            return pwd.getpwuid(st.st_uid).pw_name
-        except KeyError:
-            pass
-    return str(st.st_uid)
+_SID_CACHE_MAX_SIZE = 50_000
+_SID_CACHE: dict[tuple[str | None, bytes], tuple[str, str, str]] = {}
+_SID_CACHE_LOCK = threading.Lock()
 
 
-def _posix_effective_permissions(path: str) -> list[PermissionEntry]:
-    """Build normalized PermissionEntry records from POSIX mode bits."""
-    try:
-        st = os.lstat(path)
-    except OSError:
-        return []
-
-    owner_name = str(st.st_uid)
+@functools.lru_cache(maxsize=4096)
+def _uid_to_name(uid: int) -> str:
+    """Resolve a POSIX UID to username with bounded LRU caching."""
     if pwd is not None:
         with contextlib.suppress(KeyError):
-            owner_name = pwd.getpwuid(st.st_uid).pw_name
+            return pwd.getpwuid(uid).pw_name
+    return str(uid)
 
-    group_name = str(st.st_gid)
+
+@functools.lru_cache(maxsize=4096)
+def _gid_to_name(gid: int) -> str:
+    """Resolve a POSIX GID to group name with bounded LRU caching."""
     if grp is not None:
         with contextlib.suppress(KeyError):
-            group_name = grp.getgrgid(st.st_gid).gr_name
+            return grp.getgrgid(gid).gr_name
+    return str(gid)
+
+
+def _posix_owner(path: str, st: os.stat_result | None = None) -> str:
+    """Resolve owner username via POSIX lstat/pwd (reusing *st* when provided)."""
+    if st is None:
+        try:
+            st = os.lstat(path)
+        except OSError:
+            return "AccessDenied"
+    return _uid_to_name(st.st_uid)
+
+
+def _posix_effective_permissions(
+    path: str, st: os.stat_result | None = None
+) -> list[PermissionEntry]:
+    """Build normalized PermissionEntry records from POSIX mode bits."""
+    if st is None:
+        try:
+            st = os.lstat(path)
+        except OSError:
+            return []
+
+    owner_name = _uid_to_name(st.st_uid)
+    group_name = _gid_to_name(st.st_gid)
 
     mode = stat.S_IMODE(st.st_mode)
     entries: list[PermissionEntry] = []
@@ -553,19 +602,127 @@ def _posix_effective_permissions(path: str) -> list[PermissionEntry]:
     return entries
 
 
+def _posix_owner_and_permissions(
+    path: str,
+    *,
+    permissions: bool = True,
+    st: os.stat_result | None = None,
+) -> tuple[str, list[PermissionEntry] | None]:
+    """Resolve POSIX owner and permissions reusing a single stat call."""
+    if st is None:
+        try:
+            st = os.lstat(path)
+        except OSError:
+            return "AccessDenied", ([] if permissions else None)
+    owner = _uid_to_name(st.st_uid)
+    perms = _posix_effective_permissions(path, st=st) if permissions else None
+    return owner, perms
+
+
+def _lookup_sid_cached(
+    domain: str | None,
+    sid: Any,
+    *,
+    dead_owner_format: bool = False,
+) -> tuple[str, str, str]:  # pragma: no cover - Windows-only
+    """Resolve a Win32 PySID to ``(name, domain, object_type)`` with thread-safe caching."""
+    sid_bytes = bytes(sid) if hasattr(sid, "__bytes__") else str(sid).encode("utf-8")
+    cache_key = (domain, sid_bytes)
+    with _SID_CACHE_LOCK:
+        cached = _SID_CACHE.get(cache_key)
+    if cached is not None:
+        name, dom, obj_type = cached
+        if dead_owner_format and obj_type == "dead":
+            return f"Dead{str(sid).removeprefix('PySID')}", dom, obj_type
+        return name, dom, obj_type
+
+    try:
+        name, dom, sid_type = _win32security.LookupAccountSid(domain, sid)
+        resolved = (str(name), str(dom or ""), SID_TYPES.get(sid_type, str(sid_type)))
+    except Exception as exc:
+        winerror = getattr(exc, "winerror", None)
+        if winerror is not None and winerror != 1332:
+            return "AccessDenied", domain or "", "error"
+        resolved = (str(sid).split("PySID:")[-1], domain or "", "dead")
+
+    with _SID_CACHE_LOCK:
+        if len(_SID_CACHE) >= _SID_CACHE_MAX_SIZE:
+            _SID_CACHE.clear()
+        _SID_CACHE[cache_key] = resolved
+
+    name, dom, obj_type = resolved
+    if dead_owner_format and obj_type == "dead":
+        return f"Dead{str(sid).removeprefix('PySID')}", dom, obj_type
+    return name, dom, obj_type
+
+
+def _win32_dacl_to_entries(
+    dacl: Any,
+    domain: str | None = None,
+) -> list[PermissionEntry]:  # pragma: no cover - Windows-only
+    """Convert a Win32 PyACL DACL object into normalized PermissionEntry records."""
+    if dacl is None:
+        return []
+    entries: list[PermissionEntry] = []
+    for idx in range(dacl.GetAceCount()):
+        ace = dacl.GetAce(idx)
+        mask = ace[1]
+        sid = ace[2]
+        name, dom, obj_type = _lookup_sid_cached(domain, sid)
+        perm_label = DACL_ACCESS_MASKS.get(mask, str(mask))
+        entries.append(
+            PermissionEntry(
+                domain=dom,
+                name=name,
+                permission=perm_label,
+                object_type=obj_type,
+            )
+        )
+    return entries
+
+
+def _win32_owner_and_permissions(
+    path: str,
+    *,
+    permissions: bool = True,
+    domain: str | None = None,
+) -> tuple[str, list[PermissionEntry] | None]:  # pragma: no cover - Windows-only
+    """Fetch NTFS owner and DACL in a single Win32 GetFileSecurity RPC."""
+    target = clean_long_path(os.path.abspath(path))
+    flags = _win32security.OWNER_SECURITY_INFORMATION
+    if permissions:
+        flags |= _win32security.DACL_SECURITY_INFORMATION
+    try:
+        sd = _win32security.GetFileSecurity(target, flags)
+    except Exception:
+        if permissions:
+            # Retry owner-only in case DACL read is restricted while owner read is allowed
+            return _win32_owner(path), []
+        return "AccessDenied", None
+
+    try:
+        owner_sid = sd.GetSecurityDescriptorOwner()
+        owner_name, _dom, _otype = _lookup_sid_cached(None, owner_sid, dead_owner_format=True)
+    except Exception:
+        owner_name = "AccessDenied"
+
+    if not permissions:
+        return owner_name, None
+    try:
+        perms = _win32_dacl_to_entries(sd.GetSecurityDescriptorDacl(), domain=domain)
+    except Exception:
+        perms = []
+    return owner_name, perms
+
+
 def _win32_owner(path: str) -> str:  # pragma: no cover - Windows-only
     """Resolve NTFS object owner via Win32 GetFileSecurity."""
     target = clean_long_path(os.path.abspath(path))
     try:
         sd = _win32security.GetFileSecurity(target, _win32security.OWNER_SECURITY_INFORMATION)
         owner_sid = sd.GetSecurityDescriptorOwner()
-        try:
-            name, _domain, _otype = _win32security.LookupAccountSid(None, owner_sid)
-            return str(name)
-        except _pywintypes.error as exc:
-            if getattr(exc, "winerror", None) == 1332:
-                return f"Dead{str(owner_sid).removeprefix('PySID')}"
-            return "AccessDenied"
+        owner_name, _dom, _otype = _lookup_sid_cached(None, owner_sid, dead_owner_format=True)
+        return owner_name
     except Exception:
         return "AccessDenied"
 
@@ -578,34 +735,9 @@ def _win32_effective_permissions(
     target = clean_long_path(os.path.abspath(path))
     try:
         sd = _win32security.GetFileSecurity(target, _win32security.DACL_SECURITY_INFORMATION)
-        dacl = sd.GetSecurityDescriptorDacl()
-        if dacl is None:
-            return []
-        aces = [dacl.GetAce(i) for i in range(dacl.GetAceCount())]
+        return _win32_dacl_to_entries(sd.GetSecurityDescriptorDacl(), domain=domain)
     except Exception:
         return []
-
-    entries: list[PermissionEntry] = []
-    for ace in aces:
-        mask = ace[1]
-        sid = ace[2]
-        try:
-            name, dom, sid_type = _win32security.LookupAccountSid(domain, sid)
-            obj_type = SID_TYPES.get(sid_type, str(sid_type))
-        except Exception:
-            name = str(sid).split("PySID:")[-1]
-            dom = domain or ""
-            obj_type = "dead"
-        perm_label = DACL_ACCESS_MASKS.get(mask, str(mask))
-        entries.append(
-            PermissionEntry(
-                domain=str(dom or ""),
-                name=str(name),
-                permission=perm_label,
-                object_type=obj_type,
-            )
-        )
-    return entries
 
 
 def _win32_fileshare_permissions(path: str) -> list[SharePermissionEntry]:  # pragma: no cover
@@ -636,18 +768,14 @@ def _win32_fileshare_permissions(path: str) -> list[SharePermissionEntry]:  # pr
     for idx in range(dacl.GetAceCount()):
         ace = dacl.GetAce(idx)
         mask, sid = ace[1], ace[2]
-        try:
-            name, dom, sid_type = _win32security.LookupAccountSid(None, sid)
-            obj_type = SID_TYPES.get(sid_type, str(sid_type))
-        except Exception:
-            name, dom, obj_type = str(sid).split("PySID:")[-1], "", "dead"
+        name, dom, obj_type = _lookup_sid_cached(None, sid)
         out.append(
             SharePermissionEntry(
                 server=server,
                 fqdn=fqdn,
                 sharename=sharename,
-                acl_domain=str(dom or ""),
-                acl_name=str(name),
+                acl_domain=dom,
+                acl_name=name,
                 acl_type=obj_type,
                 permission=DACL_ACCESS_MASKS.get(mask, str(mask)),
             )

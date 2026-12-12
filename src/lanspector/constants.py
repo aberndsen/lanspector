@@ -25,7 +25,7 @@ DASHBOARD_TABLES: frozenset[str] = frozenset(
 
 TIMESTAMP_FORMAT = "%Y%m%dT%H%M%S"
 SAFE_TABLE_NAME_REGEX: re.Pattern[str] = re.compile(r"^[A-Za-z0-9_]+$")
-DEFAULT_CHUNKSIZE = 900
+DEFAULT_CHUNKSIZE = 5_000
 PROGRESS_LOG_INTERVAL = 10_000
 XLSX_SAFE_OPTIONS: dict[str, bool] = {
     "strings_to_formulas": False,
