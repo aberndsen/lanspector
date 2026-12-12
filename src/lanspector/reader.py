@@ -314,16 +314,11 @@ class CrawlReader:
                     result_frames["files"] = pd.DataFrame()
                 else:
                     root_path = str(dirs_piv.index[0])
-                    file_parent_cache: dict[str, str] = {}
-
-                    def _cached_file_parent(folder: str) -> str:
-                        hit = file_parent_cache.get(folder)
-                        if hit is None:
-                            hit = _parent_index(folder, dir_index_set, root_path, for_files=True)
-                            file_parent_cache[folder] = hit
-                        return hit
-
-                    parent_indices = [_cached_file_parent(str(idx[0])) for idx in files_piv.index]
+                    file_parents = {
+                        folder: _parent_index(folder, dir_index_set, root_path, for_files=True)
+                        for folder in {str(idx[0]) for idx in files_piv.index}
+                    }
+                    parent_indices = [file_parents[str(idx[0])] for idx in files_piv.index]
                     p1 = files_piv.reset_index(drop=True)
                     p2 = dirs_piv.loc[parent_indices].reset_index(drop=True)
                     all_cols = p1.columns.union(p2.columns)
@@ -339,9 +334,7 @@ class CrawlReader:
                     elevated_mask = delta_f.drop(columns=will_drop).sum(axis=1) > 0
                     elevated = files_piv.loc[elevated_mask.to_numpy()].copy()
                     if not elevated.empty:
-                        parent_dirs = sorted(
-                            {_cached_file_parent(str(idx[0])) for idx in elevated.index}
-                        )
+                        parent_dirs = sorted({file_parents[str(idx[0])] for idx in elevated.index})
                         to_add = dirs_piv.loc[parent_dirs].copy()
                         to_add.index = pd.MultiIndex.from_tuples(
                             [(p, "") for p in parent_dirs], names=["path", "fname"]
@@ -921,21 +914,17 @@ class CrawlReader:
         tbl = self._resolve_table(table)
         if tbl is None:
             return pd.DataFrame()
-        extra_where, params = _build_where(
-            owner=owner, subdir=subdir, table_alias="A", leading_and=True
-        )
-        inner_where, _ = _build_where(owner=owner, subdir=subdir, leading_and=True)
+        extra_where, params = _build_where(owner=owner, subdir=subdir, leading_and=True)
         params["minsize"] = int(minsize)
-        limit_sql = f" LIMIT {int(limit)}" if limit and limit > 0 else ""
         qry = (
-            f"SELECT A.* FROM [{tbl}] A "
+            f"WITH filtered AS ("
+            f"  SELECT * FROM [{tbl}] WHERE fname IS NOT NULL AND bytes >= :minsize {extra_where}"
+            f") "
+            f"SELECT f.* FROM filtered f "
             f"INNER JOIN ("
-            f"  SELECT fname, bytes FROM [{tbl}] "
-            f"  WHERE fname IS NOT NULL AND bytes >= :minsize {inner_where} "
-            f"  GROUP BY fname, bytes HAVING COUNT(*) > 1"
-            f") D ON A.fname = D.fname AND A.bytes = D.bytes "
-            f"WHERE A.fname IS NOT NULL {extra_where} "
-            f"ORDER BY A.bytes DESC, A.fname ASC{limit_sql}"
+            f"  SELECT fname, bytes FROM filtered GROUP BY fname, bytes HAVING COUNT(*) > 1"
+            f") d ON f.fname = d.fname AND f.bytes = d.bytes "
+            f"ORDER BY f.bytes DESC, f.fname ASC{_limit_clause(limit)}"
         )
         return pd.read_sql_query(text(qry), self.engine, params=params)
 
@@ -970,21 +959,18 @@ class CrawlReader:
         tbl = self._resolve_table(table)
         if tbl is None:
             return pd.DataFrame()
-        extra_where, params = _build_where(
-            owner=owner, subdir=subdir, table_alias="A", leading_and=True
-        )
-        inner_where, _ = _build_where(owner=owner, subdir=subdir, leading_and=True)
+        extra_where, params = _build_where(owner=owner, subdir=subdir, leading_and=True)
         params["minsize"] = int(minsize)
-        limit_sql = f" LIMIT {int(limit)}" if limit and limit > 0 else ""
         qry = (
-            f"SELECT A.* FROM [{tbl}] A "
+            f"WITH filtered AS ("
+            f"  SELECT * FROM [{tbl}] "
+            f"  WHERE md5 IS NOT NULL AND md5 != '' AND bytes >= :minsize {extra_where}"
+            f") "
+            f"SELECT f.* FROM filtered f "
             f"INNER JOIN ("
-            f"  SELECT md5 FROM [{tbl}] "
-            f"  WHERE md5 IS NOT NULL AND md5 != '' AND bytes >= :minsize {inner_where} "
-            f"  GROUP BY md5 HAVING COUNT(*) > 1"
-            f") D ON A.md5 = D.md5 "
-            f"WHERE A.md5 IS NOT NULL AND A.md5 != '' AND A.bytes >= :minsize {extra_where} "
-            f"ORDER BY A.bytes DESC, A.md5 ASC{limit_sql}"
+            f"  SELECT md5 FROM filtered GROUP BY md5 HAVING COUNT(*) > 1"
+            f") d ON f.md5 = d.md5 "
+            f"ORDER BY f.bytes DESC, f.md5 ASC{_limit_clause(limit)}"
         )
         return pd.read_sql_query(text(qry), self.engine, params=params)
 
@@ -1057,11 +1043,10 @@ class CrawlReader:
         tbl = self._resolve_table(table)
         if tbl is None:
             return pd.DataFrame(columns=["full_path", "length"])
-        limit_sql = f" LIMIT {int(limit)}" if limit and limit > 0 else ""
         qry = (
             f"SELECT path, fname FROM [{tbl}] "
             f"ORDER BY LENGTH(path) + CASE WHEN fname IS NOT NULL AND fname != '' "
-            f"THEN LENGTH(fname) + 1 ELSE 0 END DESC{limit_sql}"
+            f"THEN LENGTH(fname) + 1 ELSE 0 END DESC{_limit_clause(limit)}"
         )
         df = pd.read_sql_query(qry, self.engine)
         if df.empty:
@@ -1100,10 +1085,9 @@ class CrawlReader:
         if tbl is None:
             return pd.DataFrame()
         extra_where, params = _build_where(subdir=subdir, leading_and=True)
-        limit_sql = f" LIMIT {int(limit)}" if limit and limit > 0 else ""
         qry = (
             f"SELECT * FROM [{tbl}] "
-            f"WHERE (owner LIKE 'Dead%' OR owner LIKE 'S-1-5%') {extra_where}{limit_sql}"
+            f"WHERE (owner GLOB 'Dead*' OR owner GLOB 'S-1-5*') {extra_where}{_limit_clause(limit)}"
         )
         return pd.read_sql_query(text(qry), self.engine, params=params)
 
@@ -1690,10 +1674,9 @@ class CrawlReader:
         if tbl is None:
             return pd.DataFrame()
         extra_where, params = _build_where(owner=owner, subdir=subdir, leading_and=True)
-        limit_sql = f" LIMIT {int(limit)}" if limit and limit > 0 else ""
         qry = (
             f"SELECT * FROM [{tbl}] WHERE fname IS NOT NULL {extra_where} "
-            f"ORDER BY bytes DESC{limit_sql}"
+            f"ORDER BY bytes DESC{_limit_clause(limit)}"
         )
         files = pd.read_sql_query(text(qry), self.engine, params=params)
         if files.empty:
@@ -1742,7 +1725,6 @@ class CrawlReader:
         has_files = self._table_has_files(tbl, owner=owner, subdir=subdir)
         fname_cond = "fname IS NOT NULL" if has_files else "fname IS NULL"
         extra_where, params = _build_where(owner=owner, subdir=subdir, leading_and=True)
-        limit_sql = f" LIMIT {int(limit)}" if limit and limit > 0 else ""
         select_cols = (
             "path, COALESCE(SUM(bytes), 0) AS size, MAX(atime) AS max_atime"
             if max_atime
@@ -1751,7 +1733,7 @@ class CrawlReader:
         qry = (
             f"SELECT {select_cols} FROM [{tbl}] "
             f"WHERE {fname_cond} {extra_where} "
-            f"GROUP BY path ORDER BY size DESC{limit_sql}"
+            f"GROUP BY path ORDER BY size DESC{_limit_clause(limit)}"
         )
         grouped = pd.read_sql_query(text(qry), self.engine, params=params)
         if grouped.empty:
@@ -2233,11 +2215,10 @@ class CrawlReader:
         if tbl is None:
             return pd.DataFrame()
         extra_where, params = _build_where(owner=owner, subdir=subdir, leading_and=True)
-        limit_sql = f" LIMIT {int(limit)}" if limit and limit > 0 else ""
         qry = (
             f"SELECT * FROM [{tbl}] "
             f"WHERE {time_col} IS NOT NULL AND {time_col} != '' {extra_where} "
-            f"ORDER BY {time_col} ASC{limit_sql}"
+            f"ORDER BY {time_col} ASC{_limit_clause(limit)}"
         )
         return pd.read_sql_query(text(qry), self.engine, params=params)
 
@@ -2831,19 +2812,22 @@ def _normalize_strip_prefix(prefix: str) -> str:
 _BITMASK_CODE_LOOKUP: dict[int, str | None] = {mask: bitmask_to_code(mask) for mask in range(64)}
 
 
+def _limit_clause(limit: int | None) -> str:
+    """Return a SQL ``LIMIT`` clause when *limit* is a positive integer."""
+    return f" LIMIT {int(limit)}" if limit and limit > 0 else ""
+
+
 def _decode_bitmask_frame(frame: pd.DataFrame) -> pd.DataFrame:
     """Decode a numeric permission-bitmask DataFrame using a precomputed lookup table."""
     lookup = _BITMASK_CODE_LOOKUP
-    out = pd.DataFrame(index=frame.index)
-    for col in frame.columns:
-        out[col] = [
-            lookup[v]
-            if isinstance(v, (int, np.integer)) and 0 <= int(v) < 64
-            else bitmask_to_code(v)
-            for v in frame[col].tolist()
+    decoded_cols = {
+        i: [
+            lookup[v] if isinstance(v, (int, np.integer)) and 0 <= v < 64 else bitmask_to_code(v)
+            for v in frame.iloc[:, i].tolist()
         ]
-    out.columns = frame.columns
-    return out
+        for i in range(frame.shape[1])
+    }
+    return pd.DataFrame(decoded_cols, index=frame.index).set_axis(frame.columns, axis=1)
 
 
 def _parent_index(
