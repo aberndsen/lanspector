@@ -290,9 +290,8 @@ def crawl(
                     buf_perms.extend(perm_recs)
                     buf_pii.extend(pii_recs)
                     if len(buf_info) >= chunksize:
-                        assert engine is not None and crawl_conn is not None
+                        assert crawl_conn is not None
                         _flush_sqlite_chunk(
-                            engine,
                             crawl_conn,
                             table,
                             buf_info,
@@ -312,10 +311,9 @@ def crawl(
                     logger.warning("Reached crawl limit of {} objects; stopping.", limit)
                     break
 
-        if engine is not None and crawl_conn is not None:
+        if crawl_conn is not None:
             if buf_info or (chunk_idx == 0 and not resuming):
                 _flush_sqlite_chunk(
-                    engine,
                     crawl_conn,
                     table,
                     buf_info,
@@ -328,7 +326,7 @@ def crawl(
             with crawl_conn.begin():
                 crawl_conn.execute(
                     text(f"UPDATE [{CRAWL_INFO_TABLE}] SET [scan_end] = :end WHERE [table] = :tbl"),
-                    {"end": t_end.isoformat(sep=" ", timespec="microseconds"), "tbl": table},
+                    {"end": _iso_dt(t_end), "tbl": table},
                 )
     finally:
         if crawl_conn is not None:
@@ -1020,8 +1018,14 @@ def _create_crawl_indexes(conn: Connection, tablename: str) -> None:
             conn.exec_driver_sql(stmt)
 
 
+def _iso_dt(value: Any) -> Any:
+    """Format a datetime with fixed microsecond precision matching pandas.to_sql."""
+    if isinstance(value, datetime.datetime):
+        return value.isoformat(sep=" ", timespec="microseconds")
+    return value
+
+
 def _flush_sqlite_chunk(
-    engine: Engine,
     conn: Connection,
     tablename: str,
     info_rows: list[dict[str, Any]],
@@ -1031,7 +1035,7 @@ def _flush_sqlite_chunk(
 ) -> None:
     """Persist one buffered chunk of crawl, permission, and PII rows via bulk executemany."""
     if is_first:
-        _create_crawl_tables(engine, tablename)
+        _create_crawl_tables(conn.engine, tablename)
 
     if not (info_rows or perm_rows or pii_rows):
         return
@@ -1045,27 +1049,10 @@ def _flush_sqlite_chunk(
             )
             normalized_info = [
                 {
-                    "Id": rec["Id"],
-                    "path": rec["path"],
-                    "fname": rec["fname"],
-                    "bytes": rec["bytes"],
-                    "owner": rec["owner"],
-                    "ctime": (
-                        rec["ctime"].isoformat(sep=" ", timespec="microseconds")
-                        if isinstance(rec["ctime"], datetime.datetime)
-                        else rec["ctime"]
-                    ),
-                    "atime": (
-                        rec["atime"].isoformat(sep=" ", timespec="microseconds")
-                        if isinstance(rec["atime"], datetime.datetime)
-                        else rec["atime"]
-                    ),
-                    "mtime": (
-                        rec["mtime"].isoformat(sep=" ", timespec="microseconds")
-                        if isinstance(rec["mtime"], datetime.datetime)
-                        else rec["mtime"]
-                    ),
-                    "md5": rec["md5"],
+                    **rec,
+                    "ctime": _iso_dt(rec["ctime"]),
+                    "atime": _iso_dt(rec["atime"]),
+                    "mtime": _iso_dt(rec["mtime"]),
                 }
                 for rec in info_rows
             ]

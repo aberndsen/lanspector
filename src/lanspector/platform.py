@@ -53,6 +53,10 @@ _win32security: Any = None
 _win32net: Any = None
 _win32netcon: Any = None
 
+_SID_CACHE_MAX_SIZE = 50_000
+_SID_CACHE: dict[tuple[str | None, bytes], tuple[str, str, str]] = {}
+_SID_CACHE_LOCK = threading.Lock()
+
 if sys.platform == "win32":  # pragma: no cover - Windows-only bindings
     try:
         import win32net as _win32net
@@ -517,11 +521,6 @@ def _posix_mode_to_permission(
     return "Special"
 
 
-_SID_CACHE_MAX_SIZE = 50_000
-_SID_CACHE: dict[tuple[str | None, bytes], tuple[str, str, str]] = {}
-_SID_CACHE_LOCK = threading.Lock()
-
-
 @functools.lru_cache(maxsize=4096)
 def _uid_to_name(uid: int) -> str:
     """Resolve a POSIX UID to username with bounded LRU caching."""
@@ -629,30 +628,26 @@ def _lookup_sid_cached(
     sid_bytes = bytes(sid) if hasattr(sid, "__bytes__") else str(sid).encode("utf-8")
     cache_key = (domain, sid_bytes)
     with _SID_CACHE_LOCK:
-        cached = _SID_CACHE.get(cache_key)
-    if cached is not None:
-        name, dom, obj_type = cached
-        if dead_owner_format and obj_type == "dead":
-            return f"Dead{str(sid).removeprefix('PySID')}", dom, obj_type
-        return name, dom, obj_type
+        resolved = _SID_CACHE.get(cache_key)
 
-    try:
-        name, dom, sid_type = _win32security.LookupAccountSid(domain, sid)
-        resolved = (str(name), str(dom or ""), SID_TYPES.get(sid_type, str(sid_type)))
-    except Exception as exc:
-        winerror = getattr(exc, "winerror", None)
-        if winerror is not None and winerror != 1332:
-            return "AccessDenied", domain or "", "error"
-        resolved = (str(sid).split("PySID:")[-1], domain or "", "dead")
+    if resolved is None:
+        try:
+            name, dom, sid_type = _win32security.LookupAccountSid(domain, sid)
+            resolved = (str(name), str(dom or ""), SID_TYPES.get(sid_type, str(sid_type)))
+        except Exception as exc:
+            winerror = getattr(exc, "winerror", None)
+            if winerror is not None and winerror != 1332:
+                return "AccessDenied", domain or "", "error"
+            resolved = (str(sid).split("PySID:")[-1], domain or "", "dead")
 
-    with _SID_CACHE_LOCK:
-        if len(_SID_CACHE) >= _SID_CACHE_MAX_SIZE:
-            _SID_CACHE.clear()
-        _SID_CACHE[cache_key] = resolved
+        with _SID_CACHE_LOCK:
+            if len(_SID_CACHE) >= _SID_CACHE_MAX_SIZE:
+                _SID_CACHE.clear()
+            _SID_CACHE[cache_key] = resolved
 
     name, dom, obj_type = resolved
     if dead_owner_format and obj_type == "dead":
-        return f"Dead{str(sid).removeprefix('PySID')}", dom, obj_type
+        return f"Dead:{name}", dom, obj_type
     return name, dom, obj_type
 
 

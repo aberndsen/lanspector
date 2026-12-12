@@ -197,7 +197,8 @@ def test_crawl_creates_sqlite_indexes(sample_tree: SampleTree, tmp_path: pathlib
 def test_decode_bitmask_frame_matches_scalar() -> None:
     """Verify lookup-table bitmask frame decoding matches bitmask_to_code across values."""
     values: list[Any] = [*range(70), None, np.nan]
-    df = pd.DataFrame({"a": values, "b": list(reversed(values))})
+    cols = pd.MultiIndex.from_tuples([("CORP", "Finance"), ("BUILTIN", "Everyone")])
+    df = pd.DataFrame([values, list(reversed(values))], index=cols).T
     decoded = _decode_bitmask_frame(df)
     expected = df.map(bitmask_to_code)
     pd.testing.assert_frame_equal(decoded, expected)
@@ -232,3 +233,19 @@ def test_sql_pushdown_queries_handle_filters(sample_tree: SampleTree) -> None:
 
         dead = db.find_objects_owned_by_dead_sids(subdir=finance_subdir)
         assert_that(dead.empty).is_true()
+
+
+def test_dead_sid_query_is_case_sensitive(sample_tree: SampleTree, tmp_path: pathlib.Path) -> None:
+    """Verify find_objects_owned_by_dead_sids matches Dead*/S-1-5* case-sensitively."""
+    db_path = tmp_path / "dead_sid.db"
+    res = crawl(sample_tree.root / "finance", fout=db_path, scantype="fd", crawl_acls=False)
+    tbl = res.tablename
+
+    with CrawlReader(db_path) as db:
+        with db.engine.begin() as conn:
+            conn.execute(text(f"UPDATE [{tbl}] SET owner = 'deadpool' WHERE Id = 0"))
+            conn.execute(text(f"UPDATE [{tbl}] SET owner = 'Dead:S-1-5-21-1' WHERE Id = 1"))
+            conn.execute(text(f"UPDATE [{tbl}] SET owner = 'S-1-5-21-2' WHERE Id = 2"))
+
+        dead = db.find_objects_owned_by_dead_sids()
+        assert_that(sorted(dead["owner"].tolist())).is_equal_to(["Dead:S-1-5-21-1", "S-1-5-21-2"])
