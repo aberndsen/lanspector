@@ -20,6 +20,7 @@ from sqlalchemy import (
     DATETIME,
     TEXT,
     Column,
+    Connection,
     Engine,
     ForeignKey,
     Integer,
@@ -54,9 +55,8 @@ from lanspector.datatypes import CrawlEntry, CrawlResult, PermissionEntry, PiiFi
 from lanspector.pii import scan_file_for_pii
 from lanspector.platform import (
     clean_long_path,
-    get_effective_permissions,
     get_fileshare_permissions,
-    get_path_owner,
+    get_owner_and_permissions,
     open_read_noatime,
     strip_long_path_prefix,
 )
@@ -232,8 +232,16 @@ def crawl(
     processed = 0
 
     use_progress = sys.stderr.isatty() if show_progress is None else show_progress
+    crawl_conn: Connection | None = None
 
     try:
+        if engine is not None:
+            crawl_conn = engine.connect()
+            crawl_conn.exec_driver_sql("PRAGMA journal_mode=WAL")
+            crawl_conn.exec_driver_sql("PRAGMA synchronous=NORMAL")
+            crawl_conn.exec_driver_sql("PRAGMA temp_store=MEMORY")
+            crawl_conn.commit()
+
         yielder = yield_filesystem(
             root_str,
             ret_files=ret_files,
@@ -282,9 +290,10 @@ def crawl(
                     buf_perms.extend(perm_recs)
                     buf_pii.extend(pii_recs)
                     if len(buf_info) >= chunksize:
-                        assert engine is not None
+                        assert engine is not None and crawl_conn is not None
                         _flush_sqlite_chunk(
                             engine,
+                            crawl_conn,
                             table,
                             buf_info,
                             buf_perms,
@@ -303,23 +312,27 @@ def crawl(
                     logger.warning("Reached crawl limit of {} objects; stopping.", limit)
                     break
 
-        if engine is not None:
+        if engine is not None and crawl_conn is not None:
             if buf_info or (chunk_idx == 0 and not resuming):
                 _flush_sqlite_chunk(
                     engine,
+                    crawl_conn,
                     table,
                     buf_info,
                     buf_perms,
                     buf_pii,
                     is_first=(chunk_idx == 0 and not resuming),
                 )
+            _create_crawl_indexes(crawl_conn, table)
             t_end = datetime.datetime.now(datetime.UTC).replace(tzinfo=None)
-            with engine.begin() as conn:
-                conn.execute(
+            with crawl_conn.begin():
+                crawl_conn.execute(
                     text(f"UPDATE [{CRAWL_INFO_TABLE}] SET [scan_end] = :end WHERE [table] = :tbl"),
-                    {"end": t_end.isoformat(sep=" "), "tbl": table},
+                    {"end": t_end.isoformat(sep=" ", timespec="microseconds"), "tbl": table},
                 )
     finally:
+        if crawl_conn is not None:
+            crawl_conn.close()
         if engine is not None:
             engine.dispose()
 
@@ -609,18 +622,20 @@ def yield_filesystem(
                 if is_regular_file and max_md5 is not None and file_size <= max_md5:
                     file_md5 = md5sum(item.path)
 
+                owner_name, file_perms = get_owner_and_permissions(
+                    item.path, permissions=permissions, st=st
+                )
                 file_entry = CrawlEntry(
                     path=norm_root,
                     fname=item.name,
                     bytes=file_size,
-                    owner=get_path_owner(item.path),
+                    owner=owner_name,
                     ctime=_epoch_to_dt(st.st_ctime),
                     atime=_epoch_to_dt(st.st_atime),
                     mtime=_epoch_to_dt(st.st_mtime),
                     md5=file_md5,
                     is_symlink=is_symlink,
                 )
-                file_perms = get_effective_permissions(item.path) if permissions else None
                 file_pii = (
                     scan_file_for_pii(item.path, use_ner=use_ner)
                     if (is_regular_file and detect_pii_content)
@@ -974,39 +989,103 @@ def _validate_table_name(tablename: str) -> str:
     return tablename
 
 
+def _create_crawl_indexes(conn: Connection, tablename: str) -> None:
+    """Create post-crawl SQLite indexes to accelerate JOINs, filters, and aggregations."""
+    safe_table = _validate_table_name(tablename)
+    perm_table = f"{safe_table}{PERM_TABLE_SUFFIX}"
+    pii_table = f"{safe_table}{PII_TABLE_SUFFIX}"
+
+    with conn.begin():
+        existing = set(inspect(conn).get_table_names())
+        statements: list[str] = []
+        if safe_table in existing:
+            statements.extend(
+                [
+                    f"CREATE INDEX IF NOT EXISTS [idx_{safe_table}_path_fname] ON [{safe_table}] (path, fname)",
+                    f"CREATE INDEX IF NOT EXISTS [idx_{safe_table}_bytes] ON [{safe_table}] (bytes)",
+                    f"CREATE INDEX IF NOT EXISTS [idx_{safe_table}_md5] ON [{safe_table}] (md5)",
+                    f"CREATE INDEX IF NOT EXISTS [idx_{safe_table}_owner] ON [{safe_table}] (owner)",
+                ]
+            )
+        if perm_table in existing:
+            statements.append(
+                f"CREATE INDEX IF NOT EXISTS [idx_{perm_table}_id] ON [{perm_table}] (Id)"
+            )
+        if pii_table in existing:
+            statements.append(
+                f"CREATE INDEX IF NOT EXISTS [idx_{pii_table}_id] ON [{pii_table}] (Id)"
+            )
+
+        for stmt in statements:
+            conn.exec_driver_sql(stmt)
+
+
 def _flush_sqlite_chunk(
     engine: Engine,
+    conn: Connection,
     tablename: str,
     info_rows: list[dict[str, Any]],
     perm_rows: list[dict[str, Any]],
     pii_rows: list[dict[str, Any]],
     is_first: bool,
 ) -> None:
-    """Persist one buffered chunk of crawl, permission, and PII rows to SQLite."""
+    """Persist one buffered chunk of crawl, permission, and PII rows via bulk executemany."""
     if is_first:
         _create_crawl_tables(engine, tablename)
 
-    if info_rows:
-        df_info = _records_to_df(info_rows, CRAWL_DATA_COLUMNS)
-        df_info.to_sql(tablename, engine, if_exists="append", index=False, chunksize=100)
-    if perm_rows:
-        df_perms = _records_to_df(perm_rows, PERM_DATA_COLUMNS)
-        df_perms.to_sql(
-            f"{tablename}{PERM_TABLE_SUFFIX}",
-            engine,
-            if_exists="append",
-            index=False,
-            chunksize=100,
-        )
-    if pii_rows:
-        df_pii = _records_to_df(pii_rows, PII_DATA_COLUMNS)
-        df_pii.to_sql(
-            f"{tablename}{PII_TABLE_SUFFIX}",
-            engine,
-            if_exists="append",
-            index=False,
-            chunksize=100,
-        )
+    if not (info_rows or perm_rows or pii_rows):
+        return
+
+    with conn.begin():
+        if info_rows:
+            info_sql = text(
+                f"INSERT INTO [{tablename}] "
+                "(Id, path, fname, bytes, owner, ctime, atime, mtime, md5) "
+                "VALUES (:Id, :path, :fname, :bytes, :owner, :ctime, :atime, :mtime, :md5)"
+            )
+            normalized_info = [
+                {
+                    "Id": rec["Id"],
+                    "path": rec["path"],
+                    "fname": rec["fname"],
+                    "bytes": rec["bytes"],
+                    "owner": rec["owner"],
+                    "ctime": (
+                        rec["ctime"].isoformat(sep=" ", timespec="microseconds")
+                        if isinstance(rec["ctime"], datetime.datetime)
+                        else rec["ctime"]
+                    ),
+                    "atime": (
+                        rec["atime"].isoformat(sep=" ", timespec="microseconds")
+                        if isinstance(rec["atime"], datetime.datetime)
+                        else rec["atime"]
+                    ),
+                    "mtime": (
+                        rec["mtime"].isoformat(sep=" ", timespec="microseconds")
+                        if isinstance(rec["mtime"], datetime.datetime)
+                        else rec["mtime"]
+                    ),
+                    "md5": rec["md5"],
+                }
+                for rec in info_rows
+            ]
+            conn.execute(info_sql, normalized_info)
+
+        if perm_rows:
+            perm_sql = text(
+                f"INSERT INTO [{tablename}{PERM_TABLE_SUFFIX}] "
+                "(Id, Domain, Name, Permission, ObjectType) "
+                "VALUES (:Id, :Domain, :Name, :Permission, :ObjectType)"
+            )
+            conn.execute(perm_sql, perm_rows)
+
+        if pii_rows:
+            pii_sql = text(
+                f"INSERT INTO [{tablename}{PII_TABLE_SUFFIX}] "
+                "(Id, pii_wordId, snippet) "
+                "VALUES (:Id, :pii_wordId, :snippet)"
+            )
+            conn.execute(pii_sql, pii_rows)
 
 
 def _inspect_directory(
@@ -1023,18 +1102,18 @@ def _inspect_directory(
     except OSError:
         return CrawlEntry(path=norm_root, fname=None, owner="AccessDenied"), None
 
+    owner_name, perms = get_owner_and_permissions(target, permissions=permissions, st=st)
     entry = CrawlEntry(
         path=norm_root,
         fname=None,
         bytes=st.st_size,
-        owner=get_path_owner(target),
+        owner=owner_name,
         ctime=_epoch_to_dt(st.st_ctime),
         atime=_epoch_to_dt(st.st_atime),
         mtime=_epoch_to_dt(st.st_mtime),
         md5=None,
         is_symlink=False,
     )
-    perms = get_effective_permissions(target) if permissions else None
     return entry, perms
 
 
